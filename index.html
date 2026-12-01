@@ -494,7 +494,7 @@ async function batchAIProcess(sections, {buildPrompt, aiCall, groupCharLimit=300
 
 
 // ─── 단체(학교·반) 계정 유틸 ───────────────────────────────────────────────
-const APP_VERSION="v1.8";
+const APP_VERSION="v1.9";
 const LOGIN_DOMAIN="study-ai.local"; // 아이디 로그인용 내부 이메일 도메인 (실제 메일 발송 없음)
 function makeLoginEmail(v){
   const s=(v||"").trim().toLowerCase();
@@ -3049,6 +3049,8 @@ function AdminScreen({user,onLogout}){
   const [tProgress,setTProgress]=useState("");
   const [newTeacher,setNewTeacher]=useState({name:"",loginId:"",password:"",classIds:[]});
   const [classCoin,setClassCoin]=useState({classId:"",amount:3});
+  const [openOrgs,setOpenOrgs]=useState({});
+  const [selCls,setSelCls]=useState([]);
   const [rq,setRq]=useState("");
   const [rOrg,setROrg]=useState("");
   const [rCls,setRCls]=useState("");
@@ -3279,6 +3281,28 @@ function AdminScreen({user,onLogout}){
       saveBlob(blob,(org?org.name:(isTeacher?"우리반":"전체"))+"_보고서_"+new Date().toISOString().slice(0,10)+".zip");
     }catch(e){alert("ZIP을 만들지 못했습니다: "+e.message);}
     setZipBusy(false);
+  };
+
+  /* v1.9 반 일괄 삭제 */
+  const deleteClasses=async(list)=>{
+    const blocked=list.filter(c=>users.some(u=>u.classId===c.id));
+    const ok=list.filter(c=>!blocked.includes(c));
+    if(ok.length===0){alert("선택한 반에 모두 학생이 있어 삭제할 수 없습니다.\n학생을 다른 반으로 옮기거나 먼저 정리하세요.");return;}
+    const msg="선택한 "+list.length+"개 반 중 "+ok.length+"개 반을 삭제합니다."
+      +(blocked.length?"\n학생이 있는 "+blocked.length+"개 반은 건너뜁니다: "+blocked.map(c=>c.orgName+" "+c.name).slice(0,5).join(", ")+(blocked.length>5?" 외":""):"")
+      +"\n삭제하면 되돌릴 수 없습니다. 계속할까요?";
+    if(!window.confirm(msg))return;
+    try{
+      await waitFb();
+      for(let i=0;i<ok.length;i+=400){
+        const b=window._fbDb.batch();
+        ok.slice(i,i+400).forEach(c=>b.delete(window._fbDb.collection("classes").doc(c.id)));
+        await b.commit();
+      }
+      setSelCls(p=>p.filter(id=>!ok.some(c=>c.id===id)));
+      fetchAll();
+      alert(ok.length+"개 반을 삭제했습니다."+(blocked.length?"\n학생이 있는 "+blocked.length+"개 반은 남겨 두었습니다.":""));
+    }catch(e){alert("삭제 실패: "+e.message);}
   };
   const pad2=(n)=>String(n).padStart(2,"0");
   // 계정명 규칙: 학교코드 + 반코드(학년 1자리 + 반 2자리) + 번호 2자리 → yyhigh10301
@@ -3922,8 +3946,11 @@ function AdminScreen({user,onLogout}){
 
         {orgs.length===0&&<div className="info-box">아직 등록된 학교가 없습니다. 위에서 학교부터 추가하세요.</div>}
         {orgs.map(o=>{
-          const oc=classes.filter(c=>c.orgId===o.id);
+          const oc=sortCls(classes.filter(c=>c.orgId===o.id));
           const stuCount=users.filter(u=>u.orgId===o.id).length;
+          const isOpen=!!openOrgs[o.id];
+          const selInOrg=oc.filter(c=>selCls.includes(c.id));
+          const allSel=oc.length>0&&selInOrg.length===oc.length;
           return <div key={o.id} className="card" style={{marginBottom:14}}>
             <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10}}>
               <div style={{fontSize:15,fontWeight:600}}>{o.name} <span style={{fontFamily:"var(--mono)",fontSize:11,color:"var(--text3)"}}>({o.code})</span></div>
@@ -3935,11 +3962,20 @@ function AdminScreen({user,onLogout}){
               </div>
             </div>
             {oc.length===0?<div style={{fontSize:12,color:"var(--text3)"}}>등록된 반이 없습니다.</div>:
-            <table className="admin-table">
-              <thead><tr><th>반</th><th>코드</th><th>학생 수</th><th>담임교사</th><th>아이디 예시</th><th>아이디표 · 관리</th></tr></thead>
+            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",gap:8,flexWrap:"wrap",cursor:"pointer",padding:"8px 10px",background:"var(--surface2)",borderRadius:"var(--r)",marginBottom:isOpen?10:0}}
+              onClick={()=>setOpenOrgs(p=>({...p,[o.id]:!p[o.id]}))}>
+              <div style={{fontSize:13,fontWeight:600}}>{isOpen?"▼":"▶"} 반 목록 ({oc.length}개){selInOrg.length>0&&<span style={{color:"var(--accent)",marginLeft:8}}>{selInOrg.length}개 선택됨</span>}</div>
+              {isOpen&&<button className="btn btn-danger" style={{fontSize:11,padding:"3px 10px"}} disabled={selInOrg.length===0}
+                onClick={e=>{e.stopPropagation();deleteClasses(selInOrg);}}>선택한 반 삭제 ({selInOrg.length})</button>}
+            </div>}
+            {oc.length>0&&isOpen&&<table className="admin-table">
+              <thead><tr><th style={{width:34}}><input type="checkbox" checked={allSel} title="이 학교의 반 전체 선택"
+                onChange={e=>setSelCls(p=>e.target.checked?Array.from(new Set(p.concat(oc.map(c=>c.id)))):p.filter(id=>!oc.some(c=>c.id===id)))}/></th><th>반</th><th>코드</th><th>학생 수</th><th>담임교사</th><th>아이디 예시</th><th>아이디표 · 관리</th></tr></thead>
               <tbody>
                 {oc.map(c=>(
                   <tr key={c.id}>
+                    <td><input type="checkbox" checked={selCls.includes(c.id)}
+                      onChange={e=>setSelCls(p=>e.target.checked?p.concat(c.id):p.filter(id=>id!==c.id))}/></td>
                     <td>{c.name}</td>
                     <td style={{fontFamily:"var(--mono)",fontSize:12}}>{c.code}</td>
                     <td>{users.filter(u=>u.classId===c.id).length}명</td>
