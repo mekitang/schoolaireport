@@ -493,7 +493,7 @@ async function batchAIProcess(sections, {buildPrompt, aiCall, groupCharLimit=300
 
 
 // ─── 단체(학교·반) 계정 유틸 ───────────────────────────────────────────────
-const APP_VERSION="v1.1";
+const APP_VERSION="v1.3";
 const LOGIN_DOMAIN="study-ai.local"; // 아이디 로그인용 내부 이메일 도메인 (실제 메일 발송 없음)
 function makeLoginEmail(v){
   const s=(v||"").trim().toLowerCase();
@@ -2914,9 +2914,9 @@ function AdminScreen({user,onLogout}){
   const [bulk,setBulk]=useState({classId:"",names:"",coins:3,usePw:"random",commonPw:""});
   const [bulkRunning,setBulkRunning]=useState(false);
   const [bulkProgress,setBulkProgress]=useState("");
-  const [bulkResult,setBulkResult]=useState(null);
+  const [bulkRows,setBulkRows]=useState(null); // {classId,label,rows[]}
   const [newOrg,setNewOrg]=useState({name:"",code:""});
-  const [newClass,setNewClass]=useState({orgId:"",grade:"1학년",code:"",name:""});
+  const [newClass,setNewClass]=useState({orgId:"",grades:[1],nums:[]});
   const [newTeacher,setNewTeacher]=useState({name:"",loginId:"",password:"",classIds:[]});
   const [classCoin,setClassCoin]=useState({classId:"",amount:3});
 
@@ -2986,6 +2986,31 @@ function AdminScreen({user,onLogout}){
     }catch(e){alert("담임 지정 실패: "+e.message);}
   };
 
+  const deleteClass=async(c)=>{
+    const n=users.filter(u=>u.classId===c.id).length;
+    if(n>0){alert('"'+clsLabel(c)+'"에는 학생 '+n+'명이 있어 삭제할 수 없습니다.\n학생을 다른 반으로 옮기거나 먼저 정리하세요.');return;}
+    if(!window.confirm('"'+clsLabel(c)+'" 반을 삭제합니다. 계속할까요?'))return;
+    try{
+      await waitFb();
+      const {doc,deleteDoc}=window._fbFns;
+      await deleteDoc(doc(window._fbDb,"classes",c.id));
+      fetchAll();
+    }catch(e){alert("삭제 실패: "+e.message);}
+  };
+
+  const deleteOrg=async(o)=>{
+    const cn=classes.filter(c=>c.orgId===o.id).length;
+    const sn=users.filter(u=>u.orgId===o.id).length;
+    if(cn>0||sn>0){alert('"'+o.name+'"에는 반 '+cn+'개, 학생 '+sn+'명이 남아 있어 삭제할 수 없습니다.\n반과 학생을 먼저 정리하세요.');return;}
+    if(!window.confirm('"'+o.name+'" 학교를 삭제합니다. 계속할까요?'))return;
+    try{
+      await waitFb();
+      const {doc,deleteDoc}=window._fbFns;
+      await deleteDoc(doc(window._fbDb,"orgs",o.id));
+      fetchAll();
+    }catch(e){alert("삭제 실패: "+e.message);}
+  };
+
   const createOrg=async()=>{
     const code=newOrg.code.trim().toLowerCase(); const name=newOrg.name.trim();
     if(!name||!/^[a-z0-9]{2,10}$/.test(code)){setErr("학교명과 영문 소문자·숫자 2~10자 코드를 입력하세요. (예: wonju)");return;}
@@ -3001,27 +3026,64 @@ function AdminScreen({user,onLogout}){
     }catch(e){setErr("학교 생성 실패: "+e.message);}
   };
 
-  const createClass=async()=>{
+  const pad2=(n)=>String(n).padStart(2,"0");
+  // 계정명 규칙: 학교코드 + 반코드(학년 1자리 + 반 2자리) + 번호 2자리 → yyhigh10301
+  const buildLoginId=(cls,no)=>cls.orgId+cls.code+pad2(no);
+
+  // 학년 × 반 번호를 체크해서 한꺼번에 생성
+  const createClasses=async()=>{
     const org=orgs.find(o=>o.id===newClass.orgId);
-    const code=newClass.code.trim().toLowerCase();
     if(!org){setErr("학교를 선택하세요.");return;}
-    if(!/^[a-z0-9]{1,6}$/.test(code)){setErr("반 코드는 영문 소문자·숫자 1~6자로 입력하세요. (예: 3 또는 a)");return;}
-    const name=newClass.name.trim()||(newClass.grade+" "+code+"반");
-    const id=org.id+"_"+code;
+    if(newClass.grades.length===0||newClass.nums.length===0){setErr("학년과 반 번호를 하나 이상 체크하세요.");return;}
+    const existing=new Set(classes.map(c=>c.id));
+    const todo=[];
+    newClass.grades.slice().sort((a,b)=>a-b).forEach(g=>newClass.nums.slice().sort((a,b)=>a-b).forEach(n=>{
+      const code=g+pad2(n);
+      const id=org.id+"_"+code;
+      if(!existing.has(id)) todo.push({id,g,n,code});
+    }));
+    const skipped=newClass.grades.length*newClass.nums.length-todo.length;
+    if(todo.length===0){setErr("선택한 반이 모두 이미 만들어져 있습니다.");return;}
+    if(!window.confirm(org.name+" 반 "+todo.length+"개를 만듭니다."+(skipped>0?"\n(이미 있는 "+skipped+"개는 건너뜁니다)":"")+"\n계속할까요?"))return;
     setErr("");
     try{
       await waitFb();
-      const {doc,getDoc,setDoc}=window._fbFns;
-      const ref=doc(window._fbDb,"classes",id);
-      const s=await getDoc(ref);
-      if(s.exists()){setErr("이미 같은 코드의 반이 있습니다.");return;}
-      await setDoc(ref,{orgId:org.id,orgName:org.name,code,name,grade:newClass.grade,teacherUid:"",teacherName:"",createdAt:new Date().toISOString()});
-      setNewClass(p=>({...p,code:"",name:""}));fetchAll();
+      for(let i=0;i<todo.length;i+=400){
+        const b=window._fbDb.batch();
+        todo.slice(i,i+400).forEach(t=>b.set(window._fbDb.collection("classes").doc(t.id),{
+          orgId:org.id,orgName:org.name,code:t.code,gradeNo:t.g,classNo:t.n,
+          name:t.g+"학년 "+t.n+"반",grade:t.g+"학년",
+          teacherUid:"",teacherName:"",createdAt:new Date().toISOString()
+        }));
+        await b.commit();
+      }
+      setNewClass(p=>({...p,nums:[]}));
+      fetchAll();
     }catch(e){setErr("반 생성 실패: "+e.message);}
   };
 
-  // 반 단위 일괄 생성 (관리자·담임교사 공용)
-  const runBulk=async()=>{
+  // 이미 쓰이고 있는 아이디 목록 (학생·교사)
+  const usedLoginIds=()=>{
+    const set=new Set();
+    users.concat(teachers).forEach(u=>{
+      const id=((u.loginId||loginIdOf(u.email||""))||"").toLowerCase();
+      if(id) set.add(id);
+    });
+    return set;
+  };
+  // 아이디 문제 점검: 형식 / 이미 사용 중 / 목록 안 중복
+  const idProblem=(row,rows,used)=>{
+    if(row.status==="ok") return "";
+    const id=(row.loginId||"").trim().toLowerCase();
+    if(!/^[a-z0-9._-]{3,30}$/.test(id)) return "형식 오류(영문 소문자·숫자 3~30자)";
+    if(used.has(id)) return "이미 사용 중인 아이디";
+    if(rows.some(r=>r!==row&&(r.loginId||"").trim().toLowerCase()===id)) return "목록 안에서 중복";
+    return "";
+  };
+  const updBulkRow=(i,patch)=>setBulkRows(p=>({...p,rows:p.rows.map((r,idx)=>idx===i?{...r,...patch,status:r.status==="fail"?"":r.status,msg:r.status==="fail"?"":r.msg}:r)}));
+
+  // 1단계: 명단 → 아이디 미리보기 (관리자·담임교사 공용)
+  const buildBulkPlan=()=>{
     const cls=classes.find(c=>c.id===bulk.classId);
     if(!cls){setErr("반을 선택하세요.");return;}
     const lines=bulk.names.split("\n").map(l=>l.trim()).filter(Boolean);
@@ -3036,34 +3098,53 @@ function AdminScreen({user,onLogout}){
     if(taken.size!==numbered.length){setErr("같은 번호가 중복되어 있습니다.");return;}
     let n=1;
     items.forEach(i=>{ if(!i.no){ while(taken.has(n)) n++; i.no=n; taken.add(n); } });
-    if(!window.confirm(clsLabel(cls)+" 학생 "+items.length+"명의 계정을 만듭니다. 계속할까요?")) return;
-    setErr("");setBulkResult(null);setBulkRunning(true);
+    items.sort((a,b)=>a.no-b.no);
+    setErr("");
+    setBulkRows({
+      classId:cls.id,label:clsLabel(cls),
+      rows:items.map(it=>({no:it.no,name:it.name,loginId:buildLoginId(cls,it.no),pw:bulk.usePw==="common"?bulk.commonPw:genPassword(8),status:"",msg:""}))
+    });
+  };
+
+  // 2단계: 미리보기 목록으로 계정 생성 (실패·미처리 항목만 다시 실행 가능)
+  const runBulk=async()=>{
+    if(!bulkRows) return;
+    const cls=classes.find(c=>c.id===bulkRows.classId);
+    if(!cls){setErr("반 정보를 찾을 수 없습니다.");return;}
+    const used=usedLoginIds();
+    const pending=bulkRows.rows.filter(r=>r.status!=="ok");
+    if(pending.length===0){setErr("만들 계정이 없습니다.");return;}
+    if(pending.some(r=>idProblem(r,bulkRows.rows,used))){setErr("빨간색으로 표시된 아이디를 먼저 수정하세요.");return;}
+    if(!window.confirm(bulkRows.label+" 학생 "+pending.length+"명의 계정을 만듭니다. 계속할까요?")) return;
+    setErr("");setBulkRunning(true);
     await waitFb();
     const {doc,setDoc}=window._fbFns;
     const coins=parseInt(bulk.coins,10)||0;
-    const rows=[];
-    for(let i=0;i<items.length;i++){
-      const it=items[i];
-      const loginId=cls.orgId+"-"+cls.code+"-"+String(it.no).padStart(2,"0");
+    const rows=bulkRows.rows.map(r=>({...r}));
+    let done=0;
+    for(let i=0;i<rows.length;i++){
+      const r=rows[i];
+      if(r.status==="ok") continue;
+      done++;
+      const loginId=r.loginId.trim().toLowerCase();
       const email=makeLoginEmail(loginId);
-      const pw=bulk.usePw==="common"?bulk.commonPw:genPassword(8);
-      setBulkProgress((i+1)+" / "+items.length+" · "+it.name);
+      setBulkProgress(done+" / "+pending.length+" · "+r.name);
       let uid=null;
       try{
-        uid=await createAuthAccount(email,pw);
+        uid=await createAuthAccount(email,r.pw);
         await setDoc(doc(window._fbDb,"users",uid),{
-          email,loginId,name:it.name,school:cls.orgName,grade:cls.grade,
+          email,loginId,name:r.name.trim(),school:cls.orgName,grade:cls.grade,
           orgId:cls.orgId,classId:cls.id,className:cls.name,teacherUid:cls.teacherUid||"",
           coins,role:"student",createdAt:new Date().toISOString()
         });
-        rows.push({no:it.no,name:it.name,loginId,pw,status:"성공"});
+        rows[i]={...r,loginId,status:"ok",msg:"성공"};
       }catch(e){
-        rows.push({no:it.no,name:it.name,loginId,pw:"",status:(uid?"계정만 생성됨(정보 저장 실패): ":"실패: ")+authErrMsg(e)});
+        rows[i]={...r,loginId,status:"fail",msg:(uid?"계정만 생성됨(정보 저장 실패): ":"")+authErrMsg(e)};
       }
+      setBulkRows(p=>p?({...p,rows:rows.map(x=>({...x}))}):p);
       await sleep(250);
     }
     setBulkRunning(false);setBulkProgress("");
-    setBulkResult({label:clsLabel(cls),rows});
     fetchAll();
   };
 
@@ -3473,7 +3554,7 @@ function AdminScreen({user,onLogout}){
       {tab==="orgs"&&!isTeacher&&<div className="fade">
         <div style={{marginBottom:20}}>
           <div style={{fontSize:20,fontWeight:600,marginBottom:4}}>단체 관리</div>
-          <div style={{fontSize:13,color:"var(--text3)"}}>학교와 반을 만들고 담임교사를 지정합니다. 학생 아이디는 <span style={{fontFamily:"var(--mono)"}}>학교코드-반코드-번호</span> 형태로 만들어집니다.</div>
+          <div style={{fontSize:13,color:"var(--text3)"}}>학교와 반을 만들고 담임교사를 지정합니다. 학생 아이디는 <span style={{fontFamily:"var(--mono)"}}>학교코드+학년+반(2자리)+번호(2자리)</span> 형태(예: yyhigh10301)로 만들어집니다.</div>
         </div>
         {err&&<div className="err-box">{err}</div>}
         <div className="fr2" style={{marginBottom:18}}>
@@ -3488,27 +3569,44 @@ function AdminScreen({user,onLogout}){
             <button className="btn btn-primary" onClick={createOrg}>학교 추가</button>
           </div>
           <div className="card">
-            <div className="sec-label">② 반 추가</div>
+            <div className="sec-label">② 반 일괄 추가</div>
             <div className="fg"><label>학교</label>
               <select value={newClass.orgId} onChange={e=>setNewClass(p=>({...p,orgId:e.target.value}))}>
                 <option value="">학교 선택</option>
                 {orgs.map(o=><option key={o.id} value={o.id}>{o.name}</option>)}
               </select>
             </div>
-            <div className="fr2">
-              <div className="fg"><label>학년</label>
-                <select value={newClass.grade} onChange={e=>setNewClass(p=>({...p,grade:e.target.value}))}>
-                  {["1학년","2학년","3학년"].map(g=><option key={g}>{g}</option>)}
-                </select>
-              </div>
-              <div className="fg"><label>반 코드 (예: 23)</label>
-                <input type="text" placeholder="23" value={newClass.code} onChange={e=>setNewClass(p=>({...p,code:e.target.value}))}/>
+            <div className="fg"><label>학년 (여러 개 선택 가능)</label>
+              <div style={{display:"flex",gap:6}}>
+                {[1,2,3].map(g=>{
+                  const on=newClass.grades.includes(g);
+                  return <button key={g} className={"vol-btn "+(on?"sel":"")}
+                    onClick={()=>setNewClass(p=>({...p,grades:on?p.grades.filter(x=>x!==g):[...p.grades,g]}))}>{g}학년</button>;
+                })}
               </div>
             </div>
-            <div className="fg"><label>표시 이름 (비우면 자동)</label>
-              <input type="text" placeholder="2학년 3반" value={newClass.name} onChange={e=>setNewClass(p=>({...p,name:e.target.value}))}/>
+            <div className="fg"><label>반 번호 (여러 개 선택 가능)</label>
+              <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
+                {Array.from({length:20},(_,i)=>i+1).map(n=>{
+                  const on=newClass.nums.includes(n);
+                  return <button key={n} className={"vol-btn "+(on?"sel":"")} style={{minWidth:44,padding:"6px 10px"}}
+                    onClick={()=>setNewClass(p=>({...p,nums:on?p.nums.filter(x=>x!==n):[...p.nums,n]}))}>{n}</button>;
+                })}
+              </div>
+              <div style={{display:"flex",gap:6,marginTop:8}}>
+                <button className="btn btn-ghost" style={{fontSize:11,padding:"4px 10px"}} onClick={()=>setNewClass(p=>({...p,nums:Array.from({length:15},(_,i)=>i+1)}))}>1~15반 전체</button>
+                <button className="btn btn-ghost" style={{fontSize:11,padding:"4px 10px"}} onClick={()=>setNewClass(p=>({...p,nums:[]}))}>선택 해제</button>
+              </div>
             </div>
-            <button className="btn btn-primary" onClick={createClass}>반 추가</button>
+            {(()=>{
+              const org=orgs.find(o=>o.id===newClass.orgId);
+              const total=newClass.grades.length*newClass.nums.length;
+              if(total===0) return <div style={{fontSize:11,color:"var(--text3)",marginBottom:10}}>학년과 반 번호를 체크하면 학년 × 반 수만큼 한꺼번에 만들어집니다.</div>;
+              const g=Math.min(...newClass.grades), n=Math.min(...newClass.nums);
+              return <div className="info-box">{newClass.grades.length}개 학년 × {newClass.nums.length}개 반 = <strong>{total}개 반</strong>
+                {org&&<> · 1번 학생 계정 예시: <strong style={{fontFamily:"var(--mono)"}}>{org.code}{g}{pad2(n)}01</strong></>}</div>;
+            })()}
+            <button className="btn btn-primary" onClick={createClasses}>반 일괄 추가</button>
           </div>
         </div>
 
@@ -3519,11 +3617,14 @@ function AdminScreen({user,onLogout}){
           return <div key={o.id} className="card" style={{marginBottom:14}}>
             <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10}}>
               <div style={{fontSize:15,fontWeight:600}}>{o.name} <span style={{fontFamily:"var(--mono)",fontSize:11,color:"var(--text3)"}}>({o.code})</span></div>
-              <div style={{fontSize:12,color:"var(--text3)"}}>반 {oc.length}개 · 학생 {stuCount}명</div>
+              <div style={{display:"flex",alignItems:"center",gap:10}}>
+                <div style={{fontSize:12,color:"var(--text3)"}}>반 {oc.length}개 · 학생 {stuCount}명</div>
+                <button className="btn btn-danger" style={{fontSize:11,padding:"3px 9px"}} onClick={()=>deleteOrg(o)}>학교 삭제</button>
+              </div>
             </div>
             {oc.length===0?<div style={{fontSize:12,color:"var(--text3)"}}>등록된 반이 없습니다.</div>:
             <table className="admin-table">
-              <thead><tr><th>반</th><th>코드</th><th>학생 수</th><th>담임교사</th><th>아이디 예시</th></tr></thead>
+              <thead><tr><th>반</th><th>코드</th><th>학생 수</th><th>담임교사</th><th>아이디 예시</th><th>관리</th></tr></thead>
               <tbody>
                 {oc.map(c=>(
                   <tr key={c.id}>
@@ -3537,7 +3638,8 @@ function AdminScreen({user,onLogout}){
                         {teachers.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}
                       </select>
                     </td>
-                    <td style={{fontFamily:"var(--mono)",fontSize:11,color:"var(--text3)"}}>{o.code}-{c.code}-01</td>
+                    <td style={{fontFamily:"var(--mono)",fontSize:11,color:"var(--text3)"}}>{o.code}{c.code}01</td>
+                    <td><button className="btn btn-danger" style={{fontSize:11,padding:"3px 9px"}} onClick={()=>deleteClass(c)}>삭제</button></td>
                   </tr>
                 ))}
               </tbody>
@@ -3576,68 +3678,92 @@ function AdminScreen({user,onLogout}){
 
         {createMode==="bulk"&&<>
           {classes.length===0&&<div className="warn-box">{isTeacher?"배정된 반이 없습니다. 관리자에게 문의하세요.":"먼저 '단체 관리' 탭에서 학교와 반을 만드세요."}</div>}
-          <div className="fg"><label>대상 반</label>
-            <select value={bulk.classId} onChange={e=>setBulk(p=>({...p,classId:e.target.value}))}>
-              <option value="">반 선택</option>
-              {classes.map(c=><option key={c.id} value={c.id}>{clsLabel(c)}</option>)}
-            </select>
-          </div>
-          <div className="fg"><label>학생 명단 (한 줄에 한 명)</label>
-            <textarea rows={10} placeholder={"홍길동\n김철수\n이영희\n\n번호를 직접 정하려면: 7 홍길동"}
-              value={bulk.names} onChange={e=>setBulk(p=>({...p,names:e.target.value}))}/>
-            <div style={{fontSize:11,color:"var(--text3)",marginTop:3}}>
-              줄 앞에 번호를 쓰면(예: 7 홍길동) 그 번호로 아이디가 만들어지고, 쓰지 않으면 1번부터 빈 번호에 순서대로 붙습니다. 엑셀에서 이름 열을 복사해 붙여 넣어도 됩니다.
-            </div>
-          </div>
-          <div className="fr2">
-            <div className="fg"><label>초기 코인 (1인당)</label>
-              <input type="text" value={bulk.coins} onChange={e=>setBulk(p=>({...p,coins:e.target.value}))}/>
-            </div>
-            <div className="fg"><label>초기 비밀번호</label>
-              <select value={bulk.usePw} onChange={e=>setBulk(p=>({...p,usePw:e.target.value}))}>
-                <option value="random">학생마다 랜덤 8자리 (권장)</option>
-                <option value="common">반 공통 비밀번호</option>
+          {!bulkRows&&<>
+            <div className="fg"><label>대상 반</label>
+              <select value={bulk.classId} onChange={e=>setBulk(p=>({...p,classId:e.target.value}))}>
+                <option value="">반 선택</option>
+                {classes.map(c=><option key={c.id} value={c.id}>{clsLabel(c)}</option>)}
               </select>
             </div>
-          </div>
-          {bulk.usePw==="common"&&<div className="fg"><label>공통 비밀번호 (6자 이상)</label>
-            <input type="text" value={bulk.commonPw} onChange={e=>setBulk(p=>({...p,commonPw:e.target.value}))}/>
-          </div>}
-          {(()=>{const c=classes.find(x=>x.id===bulk.classId);return c?<div className="info-box">아이디 예시: <strong style={{fontFamily:"var(--mono)"}}>{c.orgId}-{c.code}-01</strong> · 학생은 로그인 화면에서 이 아이디를 그대로 입력합니다.</div>:null;})()}
-          <button className="btn btn-primary" onClick={runBulk} disabled={bulkRunning}>
-            {bulkRunning?"생성 중...":"✅ 계정 일괄 생성"}
-          </button>
-          {bulkRunning&&<AILoad msg={"계정을 만드는 중... "+bulkProgress+" (창을 닫지 마세요)"}/>}
-          {bulkResult&&<div className="card" style={{marginTop:18}}>
-            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",flexWrap:"wrap",gap:8,marginBottom:10}}>
-              <div style={{fontSize:14,fontWeight:600}}>{bulkResult.label} 생성 결과 — 성공 {bulkResult.rows.filter(r=>r.pw).length} / {bulkResult.rows.length}명</div>
-              <div style={{display:"flex",gap:8}}>
-                <button className="btn btn-success" style={{fontSize:12}} onClick={()=>downloadCSV([["번호","이름","아이디","비밀번호","결과"],...bulkResult.rows.map(r=>[r.no,r.name,r.loginId,r.pw,r.status])],bulkResult.label.replace(/\s+/g,"_")+"_계정명단.csv")}>📥 CSV 저장</button>
-                <button className="btn btn-secondary" style={{fontSize:12}} onClick={()=>printCredentials(bulkResult.rows,bulkResult.label)}>🖨 안내문 인쇄</button>
-                <button className="btn btn-ghost" style={{fontSize:12}} onClick={()=>setBulkResult(null)}>닫기</button>
+            <div className="fg"><label>학생 명단 (한 줄에 한 명)</label>
+              <textarea rows={10} placeholder={"홍길동\n김철수\n이영희\n\n번호를 직접 정하려면: 7 홍길동"}
+                value={bulk.names} onChange={e=>setBulk(p=>({...p,names:e.target.value}))}/>
+              <div style={{fontSize:11,color:"var(--text3)",marginTop:3}}>
+                줄 앞에 번호를 쓰면(예: 7 홍길동) 그 번호로 아이디가 만들어지고, 쓰지 않으면 1번부터 빈 번호에 순서대로 붙습니다. 엑셀에서 이름 열을 복사해 붙여 넣어도 됩니다.
               </div>
             </div>
-            <div className="warn-box">⚠ 비밀번호는 이 화면에서만 확인할 수 있습니다. 닫기 전에 반드시 CSV 저장 또는 인쇄하세요.</div>
-            <table className="admin-table">
-              <thead><tr><th>번호</th><th>이름</th><th>아이디</th><th>비밀번호</th><th>결과</th></tr></thead>
-              <tbody>
-                {bulkResult.rows.map((r,i)=>(
-                  <tr key={i}>
-                    <td>{r.no}</td><td>{r.name}</td>
-                    <td style={{fontFamily:"var(--mono)",fontSize:12}}>{r.loginId}</td>
-                    <td style={{fontFamily:"var(--mono)",fontSize:12}}>{r.pw||"-"}</td>
-                    <td style={{fontSize:12,color:r.pw?"var(--success)":"var(--danger)"}}>{r.status}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>}
+            <div className="fr2">
+              <div className="fg"><label>초기 코인 (1인당)</label>
+                <input type="text" value={bulk.coins} onChange={e=>setBulk(p=>({...p,coins:e.target.value}))}/>
+              </div>
+              <div className="fg"><label>초기 비밀번호</label>
+                <select value={bulk.usePw} onChange={e=>setBulk(p=>({...p,usePw:e.target.value}))}>
+                  <option value="random">학생마다 랜덤 8자리 (권장)</option>
+                  <option value="common">반 공통 비밀번호</option>
+                </select>
+              </div>
+            </div>
+            {bulk.usePw==="common"&&<div className="fg"><label>공통 비밀번호 (6자 이상)</label>
+              <input type="text" value={bulk.commonPw} onChange={e=>setBulk(p=>({...p,commonPw:e.target.value}))}/>
+            </div>}
+            {(()=>{const c=classes.find(x=>x.id===bulk.classId);return c?<div className="info-box">아이디 예시: <strong style={{fontFamily:"var(--mono)"}}>{buildLoginId(c,1)}</strong> (학교코드 + 학년 + 반 2자리 + 번호 2자리) · 다음 단계에서 아이디를 확인하고 수정할 수 있습니다.</div>:null;})()}
+            <button className="btn btn-primary" onClick={buildBulkPlan}>① 아이디 미리보기</button>
+          </>}
+
+          {bulkRows&&(()=>{
+            const used=usedLoginIds();
+            const rows=bulkRows.rows;
+            const okCount=rows.filter(r=>r.status==="ok").length;
+            const probs=rows.map(r=>idProblem(r,rows,used));
+            const probCount=probs.filter(Boolean).length;
+            const pendingCount=rows.length-okCount;
+            return <div className="card">
+              <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",flexWrap:"wrap",gap:8,marginBottom:10}}>
+                <div style={{fontSize:14,fontWeight:600}}>{bulkRows.label} — 총 {rows.length}명 · 생성 완료 {okCount}명{probCount>0&&<span style={{color:"var(--danger)"}}> · 확인 필요 {probCount}건</span>}</div>
+                <div style={{display:"flex",gap:8,flexWrap:"wrap"}}>
+                  {pendingCount>0&&<button className="btn btn-primary" style={{fontSize:12}} onClick={runBulk} disabled={bulkRunning||probCount>0}>
+                    {okCount>0?"② 남은 "+pendingCount+"명 생성":"② 계정 생성 ("+pendingCount+"명)"}
+                  </button>}
+                  {okCount>0&&<button className="btn btn-success" style={{fontSize:12}} onClick={()=>downloadCSV([["번호","이름","아이디","비밀번호"],...rows.filter(r=>r.status==="ok").map(r=>[r.no,r.name,r.loginId,r.pw])],bulkRows.label.replace(/\s+/g,"_")+"_계정명단.csv")}>📥 CSV 저장</button>}
+                  {okCount>0&&<button className="btn btn-secondary" style={{fontSize:12}} onClick={()=>printCredentials(rows.filter(r=>r.status==="ok"),bulkRows.label)}>🖨 안내문 인쇄</button>}
+                  <button className="btn btn-ghost" style={{fontSize:12}} disabled={bulkRunning} onClick={()=>{
+                    if(pendingCount>0&&okCount>0&&!window.confirm("아직 만들지 않은 항목이 있습니다. 닫을까요?"))return;
+                    if(okCount>0&&!window.confirm("비밀번호는 이 화면에서만 확인할 수 있습니다. CSV 저장 또는 인쇄를 하셨나요? 닫을까요?"))return;
+                    setBulkRows(null);setBulk(p=>({...p,names:""}));
+                  }}>{okCount>0?"닫기":"← 명단 수정"}</button>
+                </div>
+              </div>
+              {okCount>0&&<div className="warn-box">⚠ 비밀번호는 이 화면에서만 확인할 수 있습니다. 닫기 전에 반드시 CSV 저장 또는 인쇄하세요.</div>}
+              <div style={{fontSize:11,color:"var(--text3)",marginBottom:8}}>아이디가 겹치면 빨간색으로 표시됩니다. 아이디 칸을 직접 고친 뒤 생성하세요. 생성에 실패한 항목도 여기서 고쳐서 다시 만들 수 있습니다.</div>
+              <table className="admin-table">
+                <thead><tr><th>번호</th><th>이름</th><th>아이디</th><th>비밀번호</th><th>상태</th></tr></thead>
+                <tbody>
+                  {rows.map((r,i)=>(
+                    <tr key={i}>
+                      <td>{r.no}</td>
+                      <td>{r.status==="ok"?r.name:<input type="text" value={r.name} style={{padding:"5px 8px",fontSize:12,width:110}} onChange={e=>updBulkRow(i,{name:e.target.value})}/>}</td>
+                      <td>{r.status==="ok"
+                        ?<span style={{fontFamily:"var(--mono)",fontSize:12}}>{r.loginId}</span>
+                        :<input type="text" value={r.loginId} autoCapitalize="none"
+                            style={{padding:"5px 8px",fontSize:12,width:160,fontFamily:"var(--mono)",borderColor:probs[i]?"var(--danger)":undefined}}
+                            onChange={e=>updBulkRow(i,{loginId:e.target.value})}/>}</td>
+                      <td style={{fontFamily:"var(--mono)",fontSize:12}}>{r.pw}</td>
+                      <td style={{fontSize:12,color:r.status==="ok"?"var(--success)":(probs[i]||r.status==="fail")?"var(--danger)":"var(--text3)"}}>
+                        {r.status==="ok"?"✔ 생성됨":(probs[i]||(r.status==="fail"?r.msg:"대기"))}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {bulkRunning&&<AILoad msg={"계정을 만드는 중... "+bulkProgress+" (창을 닫지 마세요)"}/>}
+            </div>;
+          })()}
         </>}
 
         {createMode==="single"&&<>
           <div className="fr2">
             <div className="fg"><label>이름 *</label><input type="text" placeholder="홍길동" value={newUser.name} onChange={e=>setNewUser(p=>({...p,name:e.target.value}))}/></div>
-            <div className="fg"><label>아이디 또는 이메일 *</label><input type="text" placeholder="wonju-23-05 또는 student@school.kr" value={newUser.email} onChange={e=>setNewUser(p=>({...p,email:e.target.value}))}/></div>
+            <div className="fg"><label>아이디 또는 이메일 *</label><input type="text" placeholder="yyhigh10305 또는 student@school.kr" value={newUser.email} onChange={e=>setNewUser(p=>({...p,email:e.target.value}))}/></div>
           </div>
           <div className="fr2">
             <div className="fg"><label>비밀번호 * (6자 이상)</label><input type="password" placeholder="••••••••" value={newUser.password} onChange={e=>setNewUser(p=>({...p,password:e.target.value}))}/></div>
