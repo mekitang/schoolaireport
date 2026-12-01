@@ -9,7 +9,7 @@
 <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore-compat.js" crossorigin="anonymous"></script>
 <script>
 (function(){
-  var cfg={apiKey:"AIzaSyB36Zz-7cyQ5AeIWxpTzVHhWicp5aW6dn4",authDomain:"research-report-aec4d.firebaseapp.com",projectId:"research-report-aec4d",storageBucket:"research-report-aec4d.firebasestorage.app",messagingSenderId:"39307211816",appId:"1:39307211816:web:f1559bf92be1df4861b11d"};
+  var cfg={apiKey:"AIzaSyDkjJaDSwOQEhnWU4R5LdMyMQfIqTUEGfs",authDomain:"report-ai-jang.firebaseapp.com",projectId:"report-ai-jang",storageBucket:"report-ai-jang.firebasestorage.app",messagingSenderId:"185177223457",appId:"1:185177223457:web:61345434d5127285f50e60"};
   if(!firebase.apps.length) firebase.initializeApp(cfg);
   var auth=firebase.auth();var db=firebase.firestore();
   function conv(o){if(!o||typeof o!=="object")return o;var r={};Object.keys(o).forEach(function(k){var v=o[k];if(v&&typeof v.toDate==="function"){r[k]=v;}else if(Array.isArray(v)){r[k]=v;}else if(v&&typeof v==="object"){r[k]=conv(v);}else{r[k]=v;}});return r;}
@@ -493,7 +493,7 @@ async function batchAIProcess(sections, {buildPrompt, aiCall, groupCharLimit=300
 
 
 // ─── 단체(학교·반) 계정 유틸 ───────────────────────────────────────────────
-const APP_VERSION="v1.0";
+const APP_VERSION="v1.1";
 const LOGIN_DOMAIN="study-ai.local"; // 아이디 로그인용 내부 이메일 도메인 (실제 메일 발송 없음)
 function makeLoginEmail(v){
   const s=(v||"").trim().toLowerCase();
